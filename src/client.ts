@@ -94,9 +94,9 @@ export class Assentry {
    * Checks a sign-in started with `startSignIn`. Once approved, returns the
    * person's credential exactly once. Never throws.
    */
-  async collectSignIn(requestId: string): Promise<SignInCollectResult> {
+  async collectSignIn(requestId: string, collectSecret?: string): Promise<SignInCollectResult> {
     try {
-      return await this.request<SignInCollectResult>("/sign-in-requests/collect", { requestId });
+      return await this.request<SignInCollectResult>("/sign-in-requests/collect", { requestId, collectSecret });
     } catch (err) {
       console.error(`[assentry] sign-in check failed: ${err instanceof Error ? err.message : String(err)}`);
       return { status: "assentry_unavailable" };

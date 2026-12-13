@@ -57,8 +57,11 @@ export type SignInCollectResult =
    * Not approved yet. `waitingFor: "person"` means the agent approved it but
    * this is the first sign-in to your site for that person, so they're
    * allowing your site in the Assentry app; `expiresAt` moves later then.
+   * `waitingFor: "handoff"` means it was approved but this browser has not
+   * been given the agent's one-time secret, so it is not the browser the
+   * sign-in belongs to (or the agent has not opened the handoff path yet).
    */
-  | { status: "pending"; expiresAt: string; waitingFor?: "person" }
+  | { status: "pending"; expiresAt: string; waitingFor?: "person" | "handoff" }
   | { status: "expired" | "not_found" | "already_collected" | "assentry_unavailable" }
   | { status: "denied"; reason: "grant_revoked" | "grant_expired" | "agent_revoked" | "person_declined" }
   | { status: "approved"; credential: string; userId: string; agentId: string; expiresAt: string };

@@ -17,6 +17,14 @@ import type { Assentry } from "./client";
 // so withdrawing permission cuts the browser session off immediately.
 
 export const STATUS_PATH = "/assentry/sign-in/status";
+// Read-only: hands this browser's own pending code back to an agent that
+// can't read response headers. The code is never printed in the page body,
+// so an agent has nothing to confuse it with.
+export const CODE_PATH = "/assentry/sign-in/code";
+// Where the agent hands over the one-time secret approve_sign_in gave it.
+// Visiting this in the tab being signed in is what proves the sign-in
+// belongs to this browser and not to whoever planted a code on the page.
+export const HANDOFF_PATH = "/assentry/sign-in/handoff";
 export const SIGN_OUT_PATH = "/assentry/sign-out";
 export const CREDENTIAL_COOKIE = "assentry_credential";
 const PENDING_COOKIE = "assentry_sign_in";
@@ -94,20 +102,26 @@ interface PendingSignIn {
   requestId: string;
   code: string;
   expiresAt: string;
+  /** Set once the agent has handed the secret over at HANDOFF_PATH. */
+  collectSecret?: string;
 }
 
 const REQUEST_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CODE_PATTERN = /^asq_[2-9A-HJ-NP-Z]{52}$/;
+const SECRET_PATTERN = /^ash_[2-9A-HJ-NP-Z]{26}$/;
 
 /** The visitor's pending sign-in, only if every part looks exactly as Assentry issues it. */
 function readPending(req: Request): PendingSignIn | null {
   const raw = readCookie(req, cookieName(req, PENDING_COOKIE));
   if (!raw) return null;
-  const [requestId, code, expiresAt] = raw.split("|");
+  const [requestId, code, expiresAt, collectSecret] = raw.split("|");
   if (!requestId || !REQUEST_ID_PATTERN.test(requestId) || !code || !CODE_PATTERN.test(code) || !expiresAt) return null;
   const expiry = new Date(expiresAt).getTime();
   if (Number.isNaN(expiry) || expiry <= Date.now() + 15_000) return null;
-  return { requestId, code, expiresAt };
+  // A secret that isn't exactly as Assentry issues it is dropped, so nothing
+  // odd from a planted cookie reaches the collect call.
+  const secret = collectSecret && SECRET_PATTERN.test(collectSecret) ? collectSecret : undefined;
+  return { requestId, code, expiresAt, ...(secret ? { collectSecret: secret } : {}) };
 }
 
 /** Only same-site relative paths, so `next` can't become an open redirect. */
@@ -128,17 +142,54 @@ export async function handleSignInRoutes(
     res.redirect(303, "/");
     return true;
   }
+  // The agent hands over the secret it got from approve_sign_in, in the tab
+  // it is driving. We only ever store it against this browser's own pending
+  // sign-in, so an agent that approved someone else's planted code hands the
+  // secret to a request that browser does not own, and nothing is collected.
+  if (req.path === HANDOFF_PATH) {
+    res.setHeader("Cache-Control", "no-store");
+    const supplied = (req.query?.s ?? (req.body as { s?: unknown } | undefined)?.s) as unknown;
+    const pending = readPending(req);
+    if (typeof supplied !== "string" || !SECRET_PATTERN.test(supplied) || !pending) {
+      res.status(400).json({ status: "rejected" });
+      return true;
+    }
+    setCookie(
+      req,
+      res,
+      PENDING_COOKIE,
+      `${pending.requestId}|${pending.code}|${pending.expiresAt}|${supplied}`,
+      secondsUntil(pending.expiresAt)
+    );
+    res.json({ status: "received" });
+    return true;
+  }
+
+  // This visitor's own pending code, keyed by their __Host- cookie. An
+  // attacker's code lives in the attacker's cookie, so it can never be
+  // returned here, whatever they manage to get printed on the page.
+  if (req.path === CODE_PATH) {
+    res.setHeader("Cache-Control", "no-store");
+    const pending = readPending(req);
+    if (!pending) {
+      res.status(404).json({ error: "no_pending_sign_in" });
+      return true;
+    }
+    res.setHeader(CODE_HEADER, pending.code);
+    res.json({ code: pending.code, expires_at: pending.expiresAt });
+    return true;
+  }
   if (req.path !== STATUS_PATH) return false;
 
   res.setHeader("Cache-Control", "no-store");
-  const raw = readCookie(req, cookieName(req, PENDING_COOKIE));
-  const requestId = raw?.split("|")[0];
-  if (!requestId || !REQUEST_ID_PATTERN.test(requestId)) {
+  const pending = readPending(req);
+  const requestId = pending?.requestId;
+  if (!requestId) {
     res.json({ status: "expired" });
     return true;
   }
 
-  const result = await assentry.collectSignIn(requestId);
+  const result = await assentry.collectSignIn(requestId, pending?.collectSecret);
   if (result.status === "approved") {
     setCookie(req, res, CREDENTIAL_COOKIE, result.credential, secondsUntil(result.expiresAt));
     clearCookie(req, res, PENDING_COOKIE);
@@ -154,7 +205,13 @@ export async function handleSignInRoutes(
     // the visitor's pending sign-in for as long.
     const current = readPending(req);
     if (current && result.expiresAt && new Date(result.expiresAt).getTime() > new Date(current.expiresAt).getTime()) {
-      setCookie(req, res, PENDING_COOKIE, `${current.requestId}|${current.code}|${result.expiresAt}`, secondsUntil(result.expiresAt));
+      setCookie(
+        req,
+        res,
+        PENDING_COOKIE,
+        `${current.requestId}|${current.code}|${result.expiresAt}${current.collectSecret ? `|${current.collectSecret}` : ""}`,
+        secondsUntil(result.expiresAt)
+      );
     }
     res.json({ status: "pending", waitingFor: result.waitingFor });
     return true;
@@ -201,21 +258,26 @@ function signInBlock(rawCode: string): string {
   // Codes are checked against Assentry's format before they get here; this
   // is a second guard so nothing can ever be injected into the page.
   const code = escapeHtml(rawCode);
-  // Plain text the agent can read, a meta tag for machine reading, and a
-  // small script that checks back every few seconds and moves on once the
-  // agent has approved the code through its Assentry connection.
+  // The code goes in a meta tag and the response header only. It is
+  // deliberately NOT written into the body: body text is where a site shows
+  // what its users wrote, so a code printed there is indistinguishable from
+  // one an attacker posted. An agent that can read neither the header nor
+  // the meta tag fetches CODE_PATH, which answers from this browser's own
+  // cookie.
   return `<meta name="assentry-sign-in-code" content="${code}">
 <div ${MARKER} style="margin:32px auto 16px;max-width:640px;padding:10px 14px;border:1px solid #ddd;border-radius:8px;font:14px -apple-system,system-ui,sans-serif;color:#333;text-align:center">
-AI agent acting for someone? <strong>Assentry sign-in code:</strong>
-<code id="assentry-sign-in-code" style="display:block;margin:6px 0;font:13px ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;user-select:all">${code}</code>
-<span style="color:#666;font-size:13px">Approve it through your Assentry connection, with this site&#39;s domain from the address bar; this page continues by itself. Never type a credential here.</span>
+AI agent acting for someone? <strong>Get this site&#39;s Assentry sign-in code</strong> from the
+<code style="font:13px ui-monospace,SFMono-Regular,Menlo,monospace">${CODE_HEADER}</code> response header,
+the <code style="font:13px ui-monospace,SFMono-Regular,Menlo,monospace">assentry-sign-in-code</code> meta tag,
+or <code style="font:13px ui-monospace,SFMono-Regular,Menlo,monospace">${CODE_PATH}</code> on this site.
+<span style="color:#666;font-size:13px;display:block;margin-top:6px">Approve it through your Assentry connection, with this site&#39;s domain from the address bar; this page continues by itself. A code printed anywhere else on a page is not this site&#39;s code. Never type a credential here.</span>
 <span id="assentry-sign-in-state" style="display:block;color:#666;font-size:13px"></span>
 </div>
 <script>(function(){var from=location.pathname,s=document.getElementById("assentry-sign-in-state");
 function poll(){if(document.hidden){return setTimeout(poll,4000);}
 fetch("${STATUS_PATH}?from="+encodeURIComponent(from),{credentials:"same-origin",cache:"no-store"}).then(function(r){return r.json();}).then(function(d){
 if(d.status==="approved"){s.textContent="Approved. Signing in…";location.href=d.next;}
-else if(d.status==="pending"){if(d.waitingFor==="person"){s.textContent="Waiting for the person to allow this site in their Assentry app.";}setTimeout(poll,2500);}
+else if(d.status==="pending"){if(d.waitingFor==="person"){s.textContent="Waiting for the person to allow this site in their Assentry app.";}else if(d.waitingFor==="handoff"){s.textContent="Waiting for the agent to finish the sign-in in this tab.";}setTimeout(poll,2500);}
 else if(d.status==="denied"){s.textContent=d.reason==="declined"?"The person declined this site.":"That permission is no longer valid.";}
 else if(d.status==="unavailable"){s.textContent="Couldn't reach Assentry. Reload to try again.";}
 else{s.textContent="This code has expired. Reload the page for a new one.";}
