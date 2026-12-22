@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/assentry/assentry-sdk/main/.github/assets/logo-dark.png">
+    <img alt="Assentry" src="https://raw.githubusercontent.com/assentry/assentry-sdk/main/.github/assets/logo-light.png" width="320">
+  </picture>
+</p>
+
 # @assentry/sdk
 
 [MIT licensed](./LICENSE). Server-side SDK for partner sites that accept authorised [Assentry](https://assentry.io) agent traffic. It wraps the `/verify`, `/profile`, and account-linking handshake against the Assentry backend. Install this instead of calling the raw API yourself.
